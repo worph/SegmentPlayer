@@ -28,6 +28,26 @@
  * classes of its own flavour (_EncodedAudioChunkClass / _AudioDataClass) and
  * the globals are never used for construction.
  *
+ * ORDER IS NOT SELF-ENFORCING. The WebCodecs decoder and encoder queues each
+ * preserve order internally, but anything we `await` *between* them does not:
+ * the polyfill's decoder fires its output callback for a whole decode batch in
+ * a synchronous loop, so ~30 conversions start back-to-back and complete in
+ * whatever order the browser finishes them. An `OfflineAudioContext` per frame
+ * (the old convert path) resolves out of order in ~5% of bursts when idle and
+ * ~33% under main-thread contention, displacing frames by up to 5 positions —
+ * and the native Opus encoder derives its output timestamps from its own sample
+ * counter, so the swap produces byte-different audio under an *identical*
+ * timestamp ladder: no gap, no duplicate PTS, no muxer clamp, no MSE error, no
+ * log line. Just occasional ~32 ms of audio played out of sequence.
+ *
+ * So: everything that touches shared state (_anchorTsUs, _sampleAccum,
+ * _totalOutSamples) or hands samples to the encoder must run in decoder-callback
+ * order. `_extractFrame` is synchronous and does all the accounting; the encode
+ * is synchronous too whenever no resampling is needed — which covers every
+ * flavour-mismatch repackage (AC3/E-AC3/DTS decoded by the polyfill and encoded
+ * natively, already at 48 kHz stereo). Only a genuine resample/downmix still
+ * needs the OfflineAudioContext, and those are serialized through `_renderChain`.
+ *
  * Output timestamps are rescaled from WebCodecs microseconds to the Opus
  * native 1/48000 timebase that the muxer is initialized with.
  */
@@ -114,6 +134,15 @@ function AudioReencoder() {
     // sample count so the encoder sees a self-consistent (sample-count, ts) pair.
     this._anchorTsUs = null;
     this._totalOutSamples = 0;
+    // Serialization for the resample/downmix path (see the ordering note at the
+    // top). Only frames that actually need an OfflineAudioContext go through it;
+    // everything else is encoded synchronously in decoder-callback order.
+    this._renderChain = Promise.resolve();
+    // Bumped by reset()/reconfigureInput()/destroy() and by the codec-pair
+    // recreate in _ensureConfigured. A render queued against the old codec pair
+    // must not be encoded into the new one — post-seek that would splice
+    // pre-seek audio into the stream.
+    this._generation = 0;
     // Failure containment (see the limits at the top of the file).
     this._reconfigs = 0;        // codec-pair recreations so far
     this._submitFails = 0;      // consecutive submitPackets() throws
@@ -275,6 +304,9 @@ AudioReencoder.prototype._ensureConfigured = function() {
         return false;
     }
     this._reconfigs++;
+    // Anything already queued on _renderChain belongs to the codec pair we are
+    // about to discard.
+    this._generation++;
     SP.log.warn("AudioReencoder", "Codec not configured (dec="
         + (this.decoder && this.decoder.state) + " enc="
         + (this.encoder && this.encoder.state) + ") — re-configuring, attempt "
@@ -341,28 +373,29 @@ AudioReencoder.prototype.init = async function(inputCodec, sampleRate, channels,
         "encoder=" + (this._encoderIsPolyfill ? "polyfill" : "native"));
 };
 
-// Resample and/or downmix a decoded AudioData to the encoder's expected
-// format using an OfflineAudioContext (which uses the browser's built-in
-// high-quality resampler and standard ITU-R BS.775-1 downmix). WebCodecs
-// AudioEncoder requires frames to match encoder.configure() exactly — it
-// does NOT auto-convert. Common mismatch: source is 44.1 kHz or multichannel.
+// Pack per-channel float planes into the interleaved f32 layout AudioData
+// wants. `read(ch)` returns the plane for channel ch (a Float32Array from the
+// decoded frame, or an AudioBuffer channel after rendering).
+function interleaveF32(read, frames, channels) {
+    var out = new Float32Array(frames * channels);
+    for (var c = 0; c < channels; c++) {
+        var plane = read(c);
+        for (var i = 0; i < frames; i++) out[i * channels + c] = plane[i];
+    }
+    return out;
+}
+
+// Pull a decoded frame apart into plain arrays and advance every piece of
+// shared timing state. SYNCHRONOUS ON PURPOSE — this is what makes the whole
+// path order-correct (see the ordering note at the top). It also closes the
+// frame immediately rather than holding decoder-owned memory across an await.
 //
-// Flavour note: the decoded AudioData is of the *decoder's* flavour, and the
-// encoder only accepts its own (a native AudioEncoder type-checks; the polyfill
-// one calls frame._libavGetData()). So whenever the two flavours differ we must
-// repackage — this path rebuilds the samples into a fresh _AudioDataClass frame,
-// which is by construction what the encoder can consume. Passing the frame
-// straight through is only safe when the format matches AND both codecs are the
-// same flavour.
-AudioReencoder.prototype._convertFrame = async function(frame) {
+// Returns a descriptor the encode step can consume with no further access to
+// the AudioData.
+AudioReencoder.prototype._extractFrame = function(frame) {
     var srcRate = frame.sampleRate;
     var srcCh = frame.numberOfChannels;
     var srcFrames = frame.numberOfFrames;
-    var sameFormat = srcRate === this.outputSampleRate && srcCh === this.outputChannels;
-    var sameFlavour = (this._usingPolyfill === this._encoderIsPolyfill);
-    if (sameFormat && sameFlavour) {
-        return frame;
-    }
 
     // Extract planar float samples from the decoded frame.
     var planes = new Array(srcCh);
@@ -381,77 +414,159 @@ AudioReencoder.prototype._convertFrame = async function(frame) {
     // Bresenham frame-count selection: maintain an integer accumulator so
     // outFrames alternates between floor and ceil of the true ratio, keeping
     // the long-run average exact. Bounded by srcRate, never grows unbounded.
+    // An OfflineAudioContext renders exactly the length it was constructed with,
+    // so this is also the rendered frame count on the resample path.
     this._sampleAccum += srcFrames * this.outputSampleRate;
     var outFrames = Math.floor(this._sampleAccum / srcRate);
     this._sampleAccum -= outFrames * srcRate;
     if (outFrames < 1) outFrames = 1;
 
-    // Render through an OfflineAudioContext at the target rate + channel count.
-    // The OAC handles resampling (src buffer's rate -> context rate) and
-    // channel-count reduction (connection downmix to destination.channelCount).
-    var oac = new OfflineAudioContext(this.outputChannels, outFrames, this.outputSampleRate);
-    var srcBuf = oac.createBuffer(srcCh, srcFrames, srcRate);
-    for (var ch = 0; ch < srcCh; ch++) srcBuf.copyToChannel(planes[ch], ch);
+    // Derive timestamp from cumulative output samples so the (numberOfFrames,
+    // timestamp) pair the encoder sees is internally consistent across the run.
+    var tsUs = this._anchorTsUs + Math.round(
+        this._totalOutSamples * 1e6 / this.outputSampleRate);
+    this._totalOutSamples += outFrames;
+
+    return {
+        planes: planes,
+        srcRate: srcRate,
+        srcCh: srcCh,
+        srcFrames: srcFrames,
+        outFrames: outFrames,
+        tsUs: tsUs,
+        generation: this._generation
+    };
+};
+
+// Build the encoder's AudioData from an extracted frame whose sample rate and
+// channel count ALREADY match the encoder config — a pure repackage into the
+// encoder's flavour, no resampling, no downmix, no await.
+//
+// This is the common case and it used to run through an OfflineAudioContext for
+// nothing: Chrome rejects `ec-3`/`ac-3` in AudioDecoder but ships a native
+// AudioEncoder, so every AC3/E-AC3 track lands on polyfill-decoder +
+// native-encoder — a flavour mismatch with an identical 48 kHz stereo format.
+// That was ~31 OfflineAudioContexts (each spinning a Blink render thread) per
+// second of audio, all of them racing each other. See the ordering note.
+AudioReencoder.prototype._repackage = function(ex) {
+    return new this._AudioDataClass({
+        format: "f32",
+        sampleRate: this.outputSampleRate,
+        numberOfFrames: ex.outFrames,
+        numberOfChannels: this.outputChannels,
+        timestamp: ex.tsUs,
+        data: interleaveF32(function(c) { return ex.planes[c]; },
+            ex.outFrames, this.outputChannels)
+    });
+};
+
+// Resample and/or downmix an extracted frame to the encoder's expected format
+// using an OfflineAudioContext (which uses the browser's built-in high-quality
+// resampler and standard ITU-R BS.775-1 downmix). WebCodecs AudioEncoder
+// requires frames to match encoder.configure() exactly — it does NOT
+// auto-convert. Common mismatch: source is 44.1 kHz or multichannel.
+//
+// ⚠ Callers MUST go through _renderChain: two OfflineAudioContexts started
+// back-to-back do not resolve in order.
+AudioReencoder.prototype._render = async function(ex) {
+    var oac = new OfflineAudioContext(this.outputChannels, ex.outFrames, this.outputSampleRate);
+    var srcBuf = oac.createBuffer(ex.srcCh, ex.srcFrames, ex.srcRate);
+    for (var ch = 0; ch < ex.srcCh; ch++) srcBuf.copyToChannel(ex.planes[ch], ch);
     var bs = oac.createBufferSource();
     bs.buffer = srcBuf;
     bs.connect(oac.destination);
     bs.start();
     var rendered = await oac.startRendering();
 
-    // Pack rendered buffer into interleaved f32 for AudioData construction.
     var renderedFrames = rendered.length;
-    var interleaved = new Float32Array(renderedFrames * this.outputChannels);
-    for (var co = 0; co < this.outputChannels; co++) {
-        var chData = rendered.getChannelData(co);
-        for (var i = 0; i < renderedFrames; i++) {
-            interleaved[i * this.outputChannels + co] = chData[i];
-        }
-    }
-
-    // Derive timestamp from cumulative output samples so the (numberOfFrames,
-    // timestamp) pair the encoder sees is internally consistent across the run.
-    var newTsUs = this._anchorTsUs + Math.round(
-        this._totalOutSamples * 1e6 / this.outputSampleRate);
-    this._totalOutSamples += renderedFrames;
-
     return new this._AudioDataClass({
         format: "f32",
         sampleRate: this.outputSampleRate,
         numberOfFrames: renderedFrames,
         numberOfChannels: this.outputChannels,
-        timestamp: newTsUs,
-        data: interleaved
+        timestamp: ex.tsUs,
+        data: interleaveF32(function(c) { return rendered.getChannelData(c); },
+            renderedFrames, this.outputChannels)
     });
 };
 
-AudioReencoder.prototype._onDecodedFrame = async function(frame) {
+// Hand one converted frame to the encoder. Closes it either way.
+AudioReencoder.prototype._encodeConverted = function(data) {
     try {
-        var converted = await this._convertFrame(frame);
-        try {
-            this.encoder.encode(converted);
-            this._encodeFails = 0;
-        } finally {
-            converted.close();
-        }
+        this.encoder.encode(data);
+        this._encodeFails = 0;
+    } finally {
+        data.close();
+    }
+};
+
+// Shared failure handling for the decode→encode path.
+//
+// Teardown races legitimately land here (the encoder was closed while a decoded
+// frame was in flight), so don't shout on the first one — but do NOT swallow
+// this unconditionally either: a *persistent* encode failure means zero Opus
+// chunks reach the muxer, and since MSE's buffered range is the intersection of
+// all tracks in the SourceBuffer, an audio track with no samples silently wedges
+// playback at readyState 1 / currentTime 0. A catch swallowing it whole is what
+// made that bug invisible.
+AudioReencoder.prototype._onConvertError = function(e) {
+    if (this._failed || !this.ready) return;
+    this._encodeFails = (this._encodeFails || 0) + 1;
+    var now = Date.now();
+    if (now - this._lastWarnTs > AUDIO_WARN_GAP_MS) {
+        this._lastWarnTs = now;
+        SP.log.warn("AudioReencoder", "Encode failed ("
+            + this._encodeFails + " consecutive):", e);
+    }
+    if (this._encodeFails >= AUDIO_ENCODE_FAIL_LIMIT) this._fail(e);
+};
+
+// Decoder output callback. Called back-to-back for every frame of a decode
+// batch, so each branch below either completes synchronously or hands off to
+// the serialized _renderChain — never a bare await (see the ordering note).
+AudioReencoder.prototype._onDecodedFrame = function(frame) {
+    // Fast path: format already matches AND both codecs are the same flavour,
+    // so the decoded frame is exactly what the encoder can consume.
+    var sameFormat = frame.sampleRate === this.outputSampleRate
+        && frame.numberOfChannels === this.outputChannels;
+    var sameFlavour = (this._usingPolyfill === this._encoderIsPolyfill);
+    if (sameFormat && sameFlavour) {
+        try { this._encodeConverted(frame); }
+        catch (e) { this._onConvertError(e); }
+        return;
+    }
+
+    var ex;
+    try {
+        ex = this._extractFrame(frame);
     } catch (e) {
         try { frame.close(); } catch (_) {}
-        // Teardown races legitimately land here (the encoder was closed while a
-        // decoded frame was in flight), so don't shout on the first one — but do
-        // NOT swallow this unconditionally either: a *persistent* encode failure
-        // means zero Opus chunks reach the muxer, and since MSE's buffered range
-        // is the intersection of all tracks in the SourceBuffer, an audio track
-        // with no samples silently wedges playback at readyState 1 / currentTime
-        // 0. This catch swallowing it whole is what made that bug invisible.
-        if (this._failed || !this.ready) return;
-        this._encodeFails = (this._encodeFails || 0) + 1;
-        var now = Date.now();
-        if (now - this._lastWarnTs > AUDIO_WARN_GAP_MS) {
-            this._lastWarnTs = now;
-            SP.log.warn("AudioReencoder", "Encode failed ("
-                + this._encodeFails + " consecutive):", e);
-        }
-        if (this._encodeFails >= AUDIO_ENCODE_FAIL_LIMIT) this._fail(e);
+        this._onConvertError(e);
+        return;
     }
+
+    // Flavour repackage only — no resampling needed, so stay synchronous.
+    // outFrames === srcFrames whenever the rates match and the Bresenham
+    // accumulator is clean; if it somehow isn't, fall through to the render
+    // path, which handles an arbitrary in/out length pair correctly.
+    if (sameFormat && ex.outFrames === ex.srcFrames) {
+        try { this._encodeConverted(this._repackage(ex)); }
+        catch (e) { this._onConvertError(e); }
+        return;
+    }
+
+    // Genuine resample/downmix: queue behind whatever is already rendering so
+    // the encoder still sees decode order.
+    var self = this;
+    this._renderChain = this._renderChain.then(function() {
+        // A reset()/reconfigure landed while this frame was queued — its samples
+        // belong to the previous codec pair and would splice stale audio in.
+        if (ex.generation !== self._generation || self._failed || !self.ready) return;
+        return self._render(ex).then(function(data) {
+            if (ex.generation !== self._generation) { data.close(); return; }
+            self._encodeConverted(data);
+        });
+    }).catch(function(e) { self._onConvertError(e); });
 };
 
 AudioReencoder.prototype._onEncodedChunk = function(chunk, metadata) {
@@ -542,10 +657,17 @@ AudioReencoder.prototype.drainPackets = function() {
 
 // Await full decode+encode drain and return remaining packets. Use on EOF to
 // recover any still-queued tail frames before writing the muxer trailer.
+//
+// The _renderChain await between the two flushes is load-bearing:
+// decoder.flush() resolves once the output callbacks have *fired*, not once
+// their conversions have reached the encoder. Flushing the encoder first would
+// drain it before the tail frames were ever handed to it, so the last batch of
+// audio would be encoded after the final drainPackets() and lost with it.
 AudioReencoder.prototype.flush = async function() {
     if (!this.ready) return [];
     try {
         await this.decoder.flush();
+        await this._renderChain;
         await this.encoder.flush();
     } catch (e) {
         // Decoder/encoder may have been closed by an error callback.
@@ -563,6 +685,9 @@ AudioReencoder.prototype.reset = async function() {
     try { this.decoder.close(); } catch (e) {}
     try { this.encoder.close(); } catch (e) {}
     this._outputQueue = [];
+    // Invalidate anything still queued on _renderChain: those samples were
+    // decoded before the seek and must not be spliced into the new stream.
+    this._generation++;
     // Re-anchor timestamps to the first post-seek input frame and clear the
     // Bresenham accumulator so frame-count rounding stays unbiased after seek.
     this._sampleAccum = 0;
@@ -628,6 +753,7 @@ AudioReencoder.prototype.reconfigureInput = async function(inputCodec, sampleRat
 };
 
 AudioReencoder.prototype.destroy = function() {
+    this._generation++;   // drop anything still queued on _renderChain
     if (this.decoder) {
         try { this.decoder.close(); } catch (e) {}
         this.decoder = null;

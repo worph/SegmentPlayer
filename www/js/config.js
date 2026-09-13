@@ -33,6 +33,13 @@ var SP = {
         MAX_BUFFER_LENGTH: parseInt(new URLSearchParams(window.location.search).get('buffer') || '300'),
         CLIENT_BUFFER_AHEAD: 30,
         CLIENT_BUFFER_BEHIND: 30,
+        // Adaptive buffer escalation (see ClientPlayer._escalateBuffer). We start
+        // optimistic (CLIENT_BUFFER_AHEAD) for a fast start, then on the first
+        // *persistent* network stall switch — for the rest of the file — to a
+        // large lead and hold playback paused until it's filled (best-effort:
+        // whichever comes first of the target, the MSE quota ceiling, or EOF).
+        CLIENT_BUFFER_AHEAD_ESCALATED: 300, // post-lag ahead target (s) — the "5 min" cushion
+        CLIENT_ESCALATE_MIN_STALL_MS: 1500, // only escalate if a stall persists this long (debounce)
         // Client-mode self-healing (see ClientPlayer watchdog/_recover).
         CLIENT_STALL_RECOVER_MS: 12000,     // pump alive but wedged this long → force re-seek
         CLIENT_PUMP_DEAD_REFILL_AHEAD: 2,   // pump exited → recover once buffer-ahead drops below this (s)

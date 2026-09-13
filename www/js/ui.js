@@ -7,6 +7,40 @@ function setStatus(text, color, pulsing) {
     SP.elements.statusDot.classList.toggle("pulse", pulsing);
 }
 
+// ---- Adaptive buffer-building overlay (client tier) ----
+// Shown while ClientPlayer holds playback paused to fill the escalated buffer
+// after the first network stall. `onPlayNow` is invoked if the user bails early.
+function formatBufferTime(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return m + ":" + (s < 10 ? "0" : "") + s;
+}
+
+function showBufferOverlay(onPlayNow) {
+    var ov = document.getElementById("bufferOverlay");
+    if (!ov) return;
+    var btn = document.getElementById("bufferOverlayBtn");
+    if (btn) {
+        btn.onclick = function() { if (typeof onPlayNow === "function") onPlayNow(); };
+    }
+    updateBufferOverlay(0, 0);
+    ov.hidden = false;
+}
+
+function updateBufferOverlay(currentSec, targetSec) {
+    var fill = document.getElementById("bufferOverlayFill");
+    var text = document.getElementById("bufferOverlayText");
+    var pct = targetSec > 0 ? Math.min(100, (currentSec / targetSec) * 100) : 0;
+    if (fill) fill.style.width = pct.toFixed(1) + "%";
+    if (text) text.textContent = formatBufferTime(currentSec) + " / " + formatBufferTime(targetSec);
+}
+
+function hideBufferOverlay() {
+    var ov = document.getElementById("bufferOverlay");
+    if (ov) ov.hidden = true;
+}
+
 function updateQualityDisplay() {
     var resEl = document.getElementById("adaptiveQualityRes");
 

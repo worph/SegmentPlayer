@@ -20,6 +20,9 @@ function ClientPlayer(videoElement) {
     this.currentAudioTrack = 0;
     this._audioAbsIdx = -1;          // absolute stream index for the active audio track
     this._seekHandler = null;
+    this._playingHandler = null;     // 'playing' listener — disarms escalation
+    this._waitingHandler = null;     // 'waiting' listener — arms escalation on rebuffer
+    this._hasPlayed = false;         // true once playback actually started (gates 'waiting')
     this._seekGeneration = 0;
     this._pumpPromise = null;
     this._primerBatch = null;        // first post-seek packet batch (peeked to derive muxer base)
@@ -39,6 +42,17 @@ function ClientPlayer(videoElement) {
     this._lastProgressTs = 0;        // wall-clock of the last forward progress
     this._recoveryTimes = [];        // recent recovery timestamps (sliding window)
     this._filepath = null;           // stored so _hardReload can rebuild the pipeline
+
+    // Adaptive buffer escalation (see _escalateBuffer). Per-instance = per-file
+    // (player.js builds a fresh ClientPlayer per file), and deliberately NOT reset
+    // in load(), so the escalated state survives a _hardReload recovery.
+    this._aheadTarget = (SP.config && SP.config.CLIENT_BUFFER_AHEAD) || 30; // dynamic read-ahead cap (s)
+    this._escalated = false;         // sticky: switched to big-buffer mode after first lag
+    this._prebuffering = false;      // holding playback paused while the escalated buffer fills
+    this._quotaCapped = false;       // MSE SourceBuffer refused to grow (append quota hit)
+    this._stallEscalateTimer = null; // debounce: escalate only if a stall persists
+    this._bufferMonitorTimer = null; // drives the "Building buffer" progress + resume check
+    this._pendingAppend = null;      // fMP4 bytes held back when the SourceBuffer was full
 
     // Subordinate concerns kept as separate objects — see end of file.
     this.subtitles = new ClientSubtitleCollector(this);
@@ -126,13 +140,16 @@ ClientPlayer.prototype.load = async function(filepath, probeData, audioTrackIdx)
         self._stallStartTs = Date.now();
         SP.log.warn("ClientPlayer", "Network stall — range read retrying ["
             + self._diag() + "]");
-        setStatus("Buffering…", "#ffd43b", true);
+        if (!self._prebuffering) setStatus("Buffering…", "#ffd43b", true);
+        // A failing byte source is one kind of "network lag" — arm escalation.
+        self._armEscalation();
     };
     this.demuxer.onStallEnd = function() {
         var ms = self._stallStartTs ? (Date.now() - self._stallStartTs) : 0;
         SP.log.info("ClientPlayer", "Network stall recovered after " + ms + "ms");
         self._stallStartTs = 0;
-        setStatus("Client-side", "#51cf66");
+        self._disarmEscalation(); // cleared before the debounce fired → not persistent
+        if (!self._prebuffering) setStatus("Client-side", "#51cf66");
     };
     await this.demuxer.init();
 
@@ -205,9 +222,23 @@ ClientPlayer.prototype._pumpLoop = async function() {
     try {
     while (this.running) {
         try {
+            // Flush any batch held back by a full SourceBuffer before reading
+            // more — fMP4 fragments must append in order, so pending goes first.
+            if (this._pendingAppend) {
+                if (await this._tryAppend(this._pendingAppend)) {
+                    this._pendingAppend = null;
+                } else {
+                    await sleep(500);
+                    continue;
+                }
+            }
+
             var ahead = getBufferedAhead(this.video);
-            if (ahead > SP.config.CLIENT_BUFFER_AHEAD) {
-                setStatus("Client-side", "#51cf66");
+            // Idle once we've filled the current read-ahead target. _aheadTarget
+            // starts at CLIENT_BUFFER_AHEAD and jumps to the escalated cushion
+            // after the first persistent stall (see _escalateBuffer).
+            if (ahead > this._aheadTarget) {
+                if (!this._prebuffering) setStatus("Client-side", "#51cf66");
                 await sleep(1000);
                 continue;
             }
@@ -310,9 +341,17 @@ ClientPlayer.prototype._pumpLoop = async function() {
             if (!this.running) break;
 
             if (fmp4Data && fmp4Data.length > 0) {
-                await waitForSBUpdate(this.sourceBuffer);
-                this.sourceBuffer.appendBuffer(fmp4Data);
-                await waitForSBUpdate(this.sourceBuffer);
+                // Append via the quota-aware helper. If the SourceBuffer is still
+                // full even after evicting (the real ceiling on the escalated
+                // cushion for high-bitrate files), stash the exact bytes — never
+                // re-mux, the muxer is stateful — and flush them at the top of the
+                // next iteration once the advancing playhead has freed space.
+                var appended = await this._tryAppend(fmp4Data);
+                if (!appended) {
+                    this._pendingAppend = fmp4Data;
+                    await sleep(500);
+                    continue;
+                }
 
                 this.stats.bytesRead += fmp4Data.length;
                 this.stats.packetsRead++;
@@ -323,9 +362,13 @@ ClientPlayer.prototype._pumpLoop = async function() {
 
                 if (firstData) {
                     firstData = false;
-                    setStatus("Client-side", "#51cf66");
-                    if (this.video.paused) {
-                        this.video.play().catch(function() {});
+                    // Don't optimistic-start if we're already holding paused to
+                    // fill the escalated buffer (a stall hit before first frame).
+                    if (!this._prebuffering) {
+                        setStatus("Client-side", "#51cf66");
+                        if (this.video.paused) {
+                            this.video.play().catch(function() {});
+                        }
                     }
                 }
 
@@ -381,6 +424,116 @@ ClientPlayer.prototype._evictOldData = function() {
     }
 };
 
+// Quota-aware append: appends `bytes` to the SourceBuffer, and on a full buffer
+// (QuotaExceededError — the physical ceiling on the escalated cushion) evicts
+// what's behind the playhead and retries once. Returns false if it still won't
+// fit, so the caller can hold the exact bytes and retry later without re-muxing.
+// A full buffer while prebuffering IS "the buffer is full" → resume playback so
+// the advancing playhead frees space.
+ClientPlayer.prototype._tryAppend = async function(bytes) {
+    await waitForSBUpdate(this.sourceBuffer);
+    try {
+        this.sourceBuffer.appendBuffer(bytes);
+        await waitForSBUpdate(this.sourceBuffer);
+        this._quotaCapped = false;
+        return true;
+    } catch (qe) {
+        if (!qe || qe.name !== "QuotaExceededError") throw qe;
+        this._quotaCapped = true;
+        SP.log.warn("ClientPlayer", "SourceBuffer full (quota) — capping buffer, evicting behind");
+        if (this._prebuffering) this._resumeFromPrebuffer("buffer full (MSE quota)");
+        this._evictOldData();
+        await waitForSBUpdate(this.sourceBuffer);
+        try {
+            this.sourceBuffer.appendBuffer(bytes);
+            await waitForSBUpdate(this.sourceBuffer);
+            return true;
+        } catch (qe2) {
+            if (!qe2 || qe2.name !== "QuotaExceededError") throw qe2;
+            return false;
+        }
+    }
+};
+
+// Arm the escalation debounce: escalate only if a "network lag" — a failing byte
+// source (onStallStart) OR the <video> starving its buffer after it had been
+// playing (a 'waiting' rebuffer, the slow-link case) — *persists* past
+// CLIENT_ESCALATE_MIN_STALL_MS. A blip that clears first (onStallEnd / 'playing')
+// disarms it, so a healthy link doesn't get permanently escalated on one hiccup.
+ClientPlayer.prototype._armEscalation = function() {
+    if (this._escalated || this._stallEscalateTimer) return;
+    var self = this;
+    this._stallEscalateTimer = setTimeout(function() {
+        self._stallEscalateTimer = null;
+        self._escalateBuffer();
+    }, (SP.config.CLIENT_ESCALATE_MIN_STALL_MS || 1500));
+};
+
+ClientPlayer.prototype._disarmEscalation = function() {
+    if (this._stallEscalateTimer) {
+        clearTimeout(this._stallEscalateTimer);
+        this._stallEscalateTimer = null;
+    }
+};
+
+// ── Adaptive buffer escalation ─────────────────────────────────────────────
+// The first *persistent* network lag (armed above) flips us,
+// for the rest of the file, from the optimistic start buffer to a large cushion:
+// pause playback and hold it paused while the pump fills to CLIENT_BUFFER_AHEAD_
+// ESCALATED. "Filled" is best-effort — whichever of the target, the MSE quota
+// ceiling, or EOF comes first — so a high-bitrate file that can't hold 5 min
+// still resumes. A "Play now" button lets the user bail out early.
+ClientPlayer.prototype._escalateBuffer = function() {
+    if (this._escalated || !this.video || this._ended) return;
+    this._escalated = true;
+    this._aheadTarget = SP.config.CLIENT_BUFFER_AHEAD_ESCALATED || 300;
+    this._prebuffering = true;
+    SP.log.warn("ClientPlayer", "Persistent stall — escalating buffer to "
+        + this._aheadTarget + "s and holding until filled [" + this._diag() + "]");
+    try { this.video.pause(); } catch (e) {}
+    setStatus("Building buffer…", "#ffd43b", true);
+
+    var self = this;
+    if (typeof showBufferOverlay === "function") {
+        showBufferOverlay(function() { self._resumeFromPrebuffer("user clicked Play now"); });
+    }
+    if (this._bufferMonitorTimer) clearInterval(this._bufferMonitorTimer);
+    this._bufferMonitorTimer = setInterval(function() { self._bufferMonitorTick(); }, 500);
+    this._bufferMonitorTick();
+};
+
+// Progress + resume check while holding paused. Resume once the buffer is as
+// full as it's going to get: reached the target, hit the MSE quota ceiling, or
+// buffered to EOF (remaining media shorter than the target).
+ClientPlayer.prototype._bufferMonitorTick = function() {
+    if (!this._prebuffering || !this.video) return;
+    var ahead = getBufferedAhead(this.video);
+    var target = this._aheadTarget;
+    if (typeof updateBufferOverlay === "function") updateBufferOverlay(ahead, target);
+
+    var dur = (this.probeData && this.probeData.duration) || 0;
+    var atEof = dur > 0 && (this.video.currentTime + ahead) >= (dur - 0.5);
+    if (ahead >= target) return this._resumeFromPrebuffer("buffer target reached");
+    if (this._quotaCapped) return this._resumeFromPrebuffer("buffer full (MSE quota)");
+    if (atEof) return this._resumeFromPrebuffer("buffered to end of file");
+};
+
+// Leave prebuffering: stop the monitor, hide the overlay, resume playback. The
+// escalated _aheadTarget stays in force, so the pump keeps padding the cushion
+// in the background for the rest of the file.
+ClientPlayer.prototype._resumeFromPrebuffer = function(reason) {
+    if (!this._prebuffering) return;
+    this._prebuffering = false;
+    if (this._bufferMonitorTimer) { clearInterval(this._bufferMonitorTimer); this._bufferMonitorTimer = null; }
+    if (typeof hideBufferOverlay === "function") hideBufferOverlay();
+    SP.log.info("ClientPlayer", "Resuming from prebuffer (" + reason + ") ["
+        + this._diag() + "]");
+    setStatus("Client-side", "#51cf66");
+    this._lastObservedTime = this.video ? this.video.currentTime : 0;
+    this._lastProgressTs = Date.now();
+    try { this.video.play().catch(function() {}); } catch (e) {}
+};
+
 // Compact one-line snapshot of the playback state, embedded in log lines at
 // every interesting transition so a copied log reads as a timeline of how the
 // pipeline got into trouble (buffer drained? pump dead? MSE closed?).
@@ -430,8 +583,9 @@ ClientPlayer.prototype._watchdogTick = function() {
         this._lastProgressTs = now;
     }
 
-    // A restart already in flight — leave it alone.
-    if (this._recovering) { this._lastObservedTime = ct; return; }
+    // A restart already in flight, or we're intentionally holding paused to fill
+    // the escalated buffer — leave it alone (don't mistake it for a wedge).
+    if (this._recovering || this._prebuffering) { this._lastObservedTime = ct; return; }
 
     // A fatal element error (MEDIA_ERR_DECODE from a malformed append) pauses
     // the <video>, so it would otherwise look like an intentional pause below.
@@ -590,6 +744,21 @@ ClientPlayer.prototype._setupSeekHandler = function() {
         self._restartPipeline(self.video.currentTime);
     };
     this.video.addEventListener("seeking", this._seekHandler);
+
+    // Buffer-escalation triggers on the <video> itself. A 'waiting' after
+    // playback started is a real rebuffer (buffer ran dry on a slow link) — the
+    // most common "network lag"; 'playing' means it recovered, so disarm.
+    this._hasPlayed = false;
+    this._playingHandler = function() {
+        self._hasPlayed = true;
+        self._disarmEscalation();
+    };
+    this._waitingHandler = function() {
+        if (!self._hasPlayed || self.video.seeking || self._recovering || self._prebuffering) return;
+        self._armEscalation();
+    };
+    this.video.addEventListener("playing", this._playingHandler);
+    this.video.addEventListener("waiting", this._waitingHandler);
 };
 
 // Teardown + rebuild the decode/mux pipeline at the given resume time. Shared
@@ -805,6 +974,15 @@ ClientPlayer.prototype.cleanup = function() {
     this._recovering = false;
     this._ended = false;
 
+    // Tear down buffer-escalation timers + overlay. _escalated / _aheadTarget are
+    // deliberately NOT reset here so the big-buffer decision survives a
+    // _hardReload; a genuinely new file gets a fresh ClientPlayer instance.
+    this._prebuffering = false;
+    if (this._stallEscalateTimer) { clearTimeout(this._stallEscalateTimer); this._stallEscalateTimer = null; }
+    if (this._bufferMonitorTimer) { clearInterval(this._bufferMonitorTimer); this._bufferMonitorTimer = null; }
+    this._pendingAppend = null;
+    if (typeof hideBufferOverlay === "function") hideBufferOverlay();
+
     this.subtitles.reset();
 
     // Drop any subtitle <track> elements + disable lingering TextTracks on
@@ -815,6 +993,15 @@ ClientPlayer.prototype.cleanup = function() {
     this.video.querySelectorAll("track").forEach(function(t) { t.remove(); });
     for (var ti = 0; ti < this.video.textTracks.length; ti++) {
         this.video.textTracks[ti].mode = "disabled";
+    }
+
+    if (this._playingHandler) {
+        this.video.removeEventListener("playing", this._playingHandler);
+        this._playingHandler = null;
+    }
+    if (this._waitingHandler) {
+        this.video.removeEventListener("waiting", this._waitingHandler);
+        this._waitingHandler = null;
     }
 
     if (this._seekHandler) {
