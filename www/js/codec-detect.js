@@ -35,9 +35,17 @@ function mapVideoCodecToMSE(codec, profile, bitDepth, width, height) {
     if (!codec) return null;
     switch (codec.toLowerCase()) {
         case "h264": case "avc":
-            // Build proper avc1 string based on profile and resolution
+            // Build proper avc1 string based on profile and resolution.
+            // ⚠ High 10 is its own profile_idc (110 = 0x6E), not High (100).
+            // Folding it into 6400 asks about 8-bit H.264, which every device
+            // says yes to — then a decoder without Hi10P fails on the first
+            // frame. Ask the true question so a "no" routes to transcode.
             var profileHex = "42E0"; // Baseline
-            if (profile === "High" || profile === "High 10") profileHex = "6400";
+            if (profile === "High 10" || (bitDepth >= 10 && profile !== "High 4:2:2"
+                    && profile !== "High 4:4:4 Predictive")) profileHex = "6E00";
+            else if (profile === "High 4:2:2") profileHex = "7A00";
+            else if (profile === "High 4:4:4 Predictive") profileHex = "F400";
+            else if (profile === "High") profileHex = "6400";
             else if (profile === "Main") profileHex = "4D40";
             else if (profile === "Baseline" || profile === "Constrained Baseline") profileHex = "42E0";
             // Level based on height (standard video resolutions)

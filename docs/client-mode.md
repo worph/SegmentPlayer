@@ -137,10 +137,34 @@ append → repeat. Backpressure and lifetime are managed by:
     clear, first-packet peek, muxer re-init, pump restart) captures the
     generation and bails if a newer seek superseded it. This is what keeps rapid
     scrubbing from interleaving two pipelines.
+- **Safety nets for output that never arrives** (ported from meta-watch, Deck
+  #760). `_demuxPtsSec` tracks the furthest PTS the demuxer has emitted, which
+  unlike `currentTime`/`buffered` does not lag the read position:
+  - demuxer more than `CLIENT_DEMUX_LEAD_MAX_SEC` past the read-ahead target →
+    hold reads (keep draining audio) instead of reading the file to the end;
+  - muxer holding output across `HELD_CALLS_STUCK` calls or
+    `CLIENT_MUX_PENDING_MAX_BYTES` → exit the pump for a watchdog rebuild;
+  - EOF with the muxer holding bytes or more than `CLIENT_EOF_TAIL_MAX_SEC`
+    unappended → rebuild instead of one giant flush append.
+- **Keyframe-aligned muxer writes** — `ClientMuxer._writeFragmentAligned`
+  flushes libav's IO buffer before every video keyframe. Without it, a batch
+  spanning several GOPs (any low-bitrate file) occasionally writes a `moof`
+  across the 256 KiB IO-buffer boundary, its size patch fails, and the stream
+  is corrupt from there on ("Fragment truncated" → media error 3).
 
 ## Seeking
 
-On a `<video>` `seeking` event (or a watchdog-driven recovery):
+On a `<video>` `seeking` event:
+
+- **In-buffer fast path** — if the target is inside a buffered range with
+  ≥1.5 s ahead (and the pump is running, not ended), nothing is rebuilt; the
+  element just seeks (~ms instead of seconds).
+- Otherwise the event is **debounced** (`CLIENT_SEEK_DEBOUNCE_MS`) so a scrub
+  costs one rebuild, and a rebuild for a target already being rebuilt is
+  skipped (a restart re-fires `seeking` at the same position by itself).
+
+Watchdog recoveries and audio-track switches call `_restartPipeline` directly
+(not debounced). A rebuild then:
 
 1. Stop the pump, abort in-flight range reads, clear the SourceBuffer.
 2. `ClientDemuxer.seek()` to the keyframe at or before the target
@@ -167,9 +191,17 @@ Recoveries are rate-limited: more than `CLIENT_RECOVER_MAX` (4) within
 **fallback that switches the file to the server `transcode` tier** — so a file
 the client pipeline can't keep up with degrades gracefully to FFmpeg.
 
-EOF is guarded too: an EOF more than `CLIENT_EOF_GUARD_SEC` (10s) from the
-probed duration is treated as a spurious short read (common on flaky networks),
-and the watchdog re-seeks rather than calling `endOfStream()`.
+EOF is guarded too: unless the demuxer's last block read reached the last byte
+of the file (`ClientDemuxer.sawFileEnd()`), an EOF more than
+`CLIENT_EOF_GUARD_SEC` (10s) from the probed duration — measured against the
+buffered end, not `currentTime` — is treated as a spurious short read (common
+on flaky networks), and the watchdog re-seeks rather than calling
+`endOfStream()`.
+
+Range fetches can't hang forever: each attempt aborts and retries after
+`CLIENT_FETCH_HEADERS_MS` without response headers or `CLIENT_FETCH_IDLE_MS`
+without body bytes. `ClientDemuxer.destroy()` latches `_destroyed` first, so a
+retry chain running during an outage stops when the user switches files.
 
 ## Audio re-encode: native WebCodecs vs. libav polyfill
 
@@ -240,6 +272,13 @@ synthesizes DTS:
 | `CLIENT_RECOVER_WINDOW_MS` | 30000 | Sliding window for recovery-rate escalation |
 | `CLIENT_RECOVER_MAX` | 4 | Recoveries allowed in window before `onFatal` → transcode |
 | `CLIENT_MAX_416_RETRIES` | 6 | Consecutive in-range HTTP 416s tolerated before accepting real EOF |
+| `CLIENT_MUX_PENDING_MAX_BYTES` | 16 MiB | Muxer holding this much unparseable output → rebuild |
+| `CLIENT_DEMUX_LEAD_MAX_SEC` | 120 | Demuxer this far past the read-ahead target → hold reads |
+| `CLIENT_EOF_TAIL_MAX_SEC` | 120 | EOF with more than this unappended → rebuild, don't flush |
+| `CLIENT_BLOCK_SEND_BYTES` | 2 MiB | Bytes `slice`d to the libav worker per block read (0 = old `subarray` view, which cloned the whole 5 MB read-ahead per 32 KB read) |
+| `CLIENT_FETCH_HEADERS_MS` | 45000 | Range request without response headers this long → retry |
+| `CLIENT_FETCH_IDLE_MS` | 10000 | Range body without bytes this long → retry |
+| `CLIENT_SEEK_DEBOUNCE_MS` | 175 | Coalesce a scrub's `seeking` events into one rebuild |
 
 ## Gotchas for future edits
 
@@ -252,3 +291,11 @@ synthesizes DTS:
   planar-format one. Re-apply and bump `POLYFILL_VERSION` after any refresh.
 - Respect **both** `loadToken` (file switch) and `_seekGeneration` (seek) in any
   new async step.
+- **Audio decoder/encoder callbacks check the generation they were created
+  under** (`audio-reencode.js`). A frame from the previous track arriving after
+  a switch would otherwise re-seed the timestamp anchor → permanent A/V offset.
+- **Embedded subtitle selection uses the probe's `stream_index`.** The server
+  drops image-based tracks (PGS/VobSub) from the probe list, so "N-th subtitle
+  stream in the demuxer" would point at the wrong (binary) track.
+- **H.264 High 10 is `avc1.6E…`**, not `6400` — asking about 8-bit High makes
+  every browser say yes, then fail on the first Hi10P frame.

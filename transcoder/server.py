@@ -1406,6 +1406,9 @@ class Handler(BaseHTTPRequestHandler):
                 tags = stream.get('tags', {})
                 subtitle_list.append({
                     'index': len(subtitle_list),
+                    # Absolute container index: the client demuxer still sees the
+                    # image-based tracks skipped above, so a dense index can't map.
+                    'stream_index': stream.get('index'),
                     'codec': codec,
                     'language': tags.get('language', 'und'),
                     'title': tags.get('title', ''),

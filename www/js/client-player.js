@@ -24,6 +24,10 @@ function ClientPlayer(videoElement) {
     this._waitingHandler = null;     // 'waiting' listener — arms escalation on rebuffer
     this._hasPlayed = false;         // true once playback actually started (gates 'waiting')
     this._seekGeneration = 0;
+    this._seekDebounceTimer = null;  // coalesces a scrub into one rebuild
+    this._restartInFlight = false;   // a _restartPipeline is running (seek duplicate guard)
+    this._restartTarget = 0;
+    this._demuxPtsSec = 0;           // furthest source PTS the demuxer has emitted — see _noteDemuxPts
     this._pumpPromise = null;
     this._primerBatch = null;        // first post-seek packet batch (peeked to derive muxer base)
     this._audioDisabled = false;     // sticky: audio tier gave up → rebuild + play video-only
@@ -72,6 +76,11 @@ ClientPlayer.prototype._buildMimeType = function() {
 };
 
 function waitForSBUpdate(sb) {
+    // Null when a teardown (e.g. _hardReload's load()) dropped the SourceBuffer
+    // under an append still in flight. Resolving is right: every caller
+    // re-checks for teardown next. Throwing only buried the real error as
+    // "Cannot read properties of null (reading 'updating')".
+    if (!sb) return Promise.resolve();
     if (!sb.updating) return Promise.resolve();
     return new Promise(function(resolve) {
         sb.addEventListener("updateend", resolve, { once: true });
@@ -99,6 +108,7 @@ ClientPlayer.prototype.load = async function(filepath, probeData, audioTrackIdx)
     this.currentAudioTrack = audioTrackIdx || 0;
     this.stats = { bytesRead: 0, packetsRead: 0, startTime: Date.now(), framesDropped: 0 };
     this._ended = false;
+    this._demuxPtsSec = 0;
     this._recovering = false;
     this._recoveryTimes = [];
 
@@ -218,6 +228,7 @@ ClientPlayer.prototype.load = async function(filepath, probeData, audioTrackIdx)
 
 ClientPlayer.prototype._pumpLoop = async function() {
     var firstData = true;
+    var leadHeld = false;
     SP.log.debug("ClientPlayer", "Pump start [" + this._diag() + "]");
     try {
     while (this.running) {
@@ -254,29 +265,75 @@ ClientPlayer.prototype._pumpLoop = async function() {
             if (this._primerBatch) {
                 result = this._primerBatch;
                 this._primerBatch = null;
+            } else if (this._demuxLeadExceeded()) {
+                // The demuxer is minutes past the playhead and the buffer still
+                // is not full: whatever it read is not reaching MSE. Reading on
+                // ends with the whole file inside the muxer. Hold, keep draining
+                // audio, and let the watchdog judge what it produces from here.
+                if (!leadHeld) {
+                    leadHeld = true;
+                    SP.log.warn("ClientPlayer", "Demuxer far ahead of the buffer — holding reads ["
+                        + this._diag() + "]");
+                }
+                await sleep(500);
+                if (!this.running) break;
+                result = { packets: {}, eof: false };
             } else {
+                leadHeld = false;
                 result = await this.demuxer.readPackets(4 * 1024 * 1024);
             }
 
             if (!this.running) break;
 
             if (result.eof && Object.keys(result.packets).length === 0) {
+                // Premature EOF far from the real end is almost always a
+                // transient read fault (flaky range server, proxy 416) or a
+                // corrupt region, not the actual end of the file. Sealing the
+                // MediaSource here would freeze playback for good. Exit the pump
+                // instead; the watchdog re-seeks to currentTime (which clears
+                // libav's EOF state) and resumes.
+                //
+                // Ask the DEMUXER whether it reached the end of the file first:
+                // every timestamp here under-reports. currentTime trails the
+                // buffer by up to CLIENT_BUFFER_AHEAD, and the buffered end
+                // trails the demuxer by the GOP the muxer still holds — on a
+                // long-GOP file a real EOF read as premature, the flush was
+                // skipped, and every recovery misread it the same way until
+                // _giveUp left a permanent spinner just short of the end.
                 var eofDur = (this.probeData && this.probeData.duration) || 0;
                 var eofCt = this.video ? this.video.currentTime : 0;
-                var nearEnd = (eofDur <= 0) ||
-                    (eofDur - eofCt) <= (SP.config.CLIENT_EOF_GUARD_SEC || 10);
+                var reachedFileEnd = this.demuxer && this.demuxer.sawFileEnd();
+                var eofReached = eofCt;
+                if (this.video && this.video.buffered.length) {
+                    eofReached = Math.max(eofReached,
+                        this.video.buffered.end(this.video.buffered.length - 1));
+                }
+                var nearEnd = reachedFileEnd || (eofDur <= 0) ||
+                    (eofDur - eofReached) <= (SP.config.CLIENT_EOF_GUARD_SEC || 10);
                 if (!nearEnd) {
-                    // Premature EOF far from the real end — almost always a
-                    // transient read fault (flaky range server, proxy 416) or a
-                    // corrupt region, not the actual end of the file. Sealing the
-                    // MediaSource here would freeze playback for good. Exit the
-                    // pump instead; the watchdog re-seeks to currentTime (which
-                    // clears libav's EOF state) and resumes.
-                    SP.log.warn("ClientPlayer", "Premature EOF at",
-                        eofCt.toFixed(1) + "s of " + eofDur + "s — will recover");
+                    SP.log.warn("ClientPlayer", "Premature EOF — produced "
+                        + eofReached.toFixed(1) + "s of " + eofDur
+                        + "s, demuxPts " + this._demuxPtsSec.toFixed(1)
+                        + "s, playhead " + eofCt.toFixed(1) + "s — will recover");
                     break;
                 }
                 SP.log.info("ClientPlayer", "End of stream (real EOF) [" + this._diag() + "]");
+                // A tail is the last GOP. If the muxer is sitting on minutes of
+                // media, or holding output it cannot parse, the flush would hand
+                // MSE one fragment the size of the rest of the file (meta-watch
+                // measured 107 MB → "Fragment truncated" → media error 3). Leave
+                // without sealing; the watchdog rebuilds at the playhead.
+                var tailSec = this._demuxPtsSec - eofReached;
+                var tailMax = SP.config.CLIENT_EOF_TAIL_MAX_SEC;
+                var muxHeld = this.muxer && this.muxer.pendingBytes() > 0;
+                if (muxHeld || (tailMax > 0 && tailSec > tailMax)) {
+                    SP.log.warn("ClientPlayer", "EOF with " + tailSec.toFixed(1)
+                        + "s of media unappended"
+                        + (muxHeld ? " (" + (this.muxer.pendingBytes() / 1048576).toFixed(1)
+                            + " MB held by the muxer)" : "")
+                        + " — not flushing, will recover [" + this._diag() + "]");
+                    break;
+                }
                 if (this.mediaSource && this.mediaSource.readyState === "open") {
                     try {
                         // Drain the audio re-encoder first so tail Opus frames
@@ -289,22 +346,20 @@ ClientPlayer.prototype._pumpLoop = async function() {
                                 finalBatch[this._audioAbsIdx] = tailAudio;
                                 var finalFrag = await this.muxer.mux(finalBatch);
                                 if (finalFrag && finalFrag.length > 0) {
-                                    await waitForSBUpdate(this.sourceBuffer);
-                                    this.sourceBuffer.appendBuffer(finalFrag);
-                                    await waitForSBUpdate(this.sourceBuffer);
+                                    await this._appendSafe(finalFrag);
                                 }
                             }
                         }
                         var tail = await this.muxer.flush();
                         if (tail && tail.length > 0) {
-                            await waitForSBUpdate(this.sourceBuffer);
-                            this.sourceBuffer.appendBuffer(tail);
-                            await waitForSBUpdate(this.sourceBuffer);
+                            await this._appendSafe(tail);
                         }
                     } catch (e) {
                         SP.log.warn("ClientPlayer", "Flush-on-EOF error:", e);
                     }
                     await waitForSBUpdate(this.sourceBuffer);
+                    // A teardown during the flush owns the MediaSource now.
+                    if (!this.running || !this.sourceBuffer) break;
                     this.mediaSource.endOfStream();
                 }
                 this._ended = true;
@@ -318,6 +373,7 @@ ClientPlayer.prototype._pumpLoop = async function() {
             var filteredPackets = {};
             var videoIdx = this.demuxer.videoStreamIndex;
             var audioIdx = this._audioAbsIdx;
+            this._noteDemuxPts(result.packets, videoIdx, audioIdx);
 
             if (result.packets[videoIdx]) {
                 filteredPackets[videoIdx] = result.packets[videoIdx];
@@ -339,6 +395,17 @@ ClientPlayer.prototype._pumpLoop = async function() {
             var fmp4Data = await this.muxer.mux(filteredPackets);
 
             if (!this.running) break;
+
+            // Output the collector cannot get past is never coming out (see
+            // ClientMuxer._noteHeld). Leave now, while there is still buffer to
+            // play: the watchdog rebuilds as it drains.
+            if (this.muxer.isStuck(SP.config.CLIENT_MUX_PENDING_MAX_BYTES)) {
+                SP.log.warn("ClientPlayer", "Muxer output stuck ("
+                    + (this.muxer.pendingBytes() / 1048576).toFixed(1) + " MB held over "
+                    + this.muxer.heldCalls() + " calls) — exiting for watchdog recovery ["
+                    + this._diag() + "]");
+                break;
+            }
 
             if (fmp4Data && fmp4Data.length > 0) {
                 // Append via the quota-aware helper. If the SourceBuffer is still
@@ -412,6 +479,53 @@ ClientPlayer.prototype._pumpLoop = async function() {
         SP.log.debug("ClientPlayer", "Pump exit [" + this._diag()
             + "] ended=" + this._ended + " firstData=" + firstData);
     }
+};
+
+// Track the furthest source PTS the demuxer has handed us, per batch, in each
+// track's own timebase. Unlike currentTime or buffered.end it does not lag the
+// read position, so it is what tells "demuxer reached the end" apart from "the
+// pipeline stopped producing" (the #760 failure: demuxer at EOF, MSE starving).
+ClientPlayer.prototype._noteDemuxPts = function(packets, videoIdx, audioIdx) {
+    if (!packets) return;
+    var streams = (this.demuxer && this.demuxer.streams) || [];
+    var self = this;
+    var note = function(idx) {
+        if (idx < 0) return;
+        var list = packets[idx];
+        if (!list || !list.length) return;
+        var st = streams[idx];
+        if (!st || !st.time_base_den) return;
+        var pts = list[list.length - 1].pts;
+        if (typeof pts !== "number" || !isFinite(pts)) return;
+        var sec = pts * st.time_base_num / st.time_base_den;
+        if (sec > self._demuxPtsSec) self._demuxPtsSec = sec;
+    };
+    note(videoIdx);
+    note(audioIdx);
+};
+
+// Has the demuxer run further past the playhead than any healthy pipeline
+// needs? Measured from the demux frontier, not from `buffered`: the point is
+// the case where the two have come apart.
+ClientPlayer.prototype._demuxLeadExceeded = function() {
+    var max = SP.config.CLIENT_DEMUX_LEAD_MAX_SEC;
+    if (!(max > 0) || !this.video || !(this._demuxPtsSec > 0)) return false;
+    return this._demuxPtsSec - this.video.currentTime > this._aheadTarget + max;
+};
+
+// Append that tolerates a teardown landing on either side of its awaits (a
+// media error during the EOF flush triggers _hardReload, whose load() nulls
+// this.sourceBuffer while the flush is still awaiting it).
+ClientPlayer.prototype._appendSafe = async function(bytes) {
+    var generation = this._seekGeneration;
+    var self = this;
+    var torndown = function() {
+        return !self.sourceBuffer || !self.running || generation !== self._seekGeneration;
+    };
+    await waitForSBUpdate(this.sourceBuffer);
+    if (torndown()) return;
+    this.sourceBuffer.appendBuffer(bytes);
+    await waitForSBUpdate(this.sourceBuffer);
 };
 
 ClientPlayer.prototype._evictOldData = function() {
@@ -740,8 +854,49 @@ ClientPlayer.prototype._setupSeekHandler = function() {
     var self = this;
     this._seekGeneration = 0;
     this._seekHandler = function() {
-        // Generation counter inside _restartPipeline handles rapid re-entry.
-        self._restartPipeline(self.video.currentTime);
+        var t = self.video.currentTime;
+
+        // Fast path: the target is already demuxed, muxed and appended. Most
+        // ±10/30 s skips and short scrubs land inside the CLIENT_BUFFER_BEHIND +
+        // ahead window, and a rebuild would remove(0, Infinity) and wait for a
+        // whole GOP to be demuxed again (meta-watch measured ~4.1 s vs ~265 ms
+        // when the element just seeks). The pump keeps reading forward from the
+        // buffered end, so nothing needs re-syncing. Not taken when the pump has
+        // exited (EOF / restart in flight) or the MediaSource isn't appendable.
+        if (self.running
+                && !self._ended
+                && self.mediaSource && self.mediaSource.readyState === "open"
+                && self._bufferedRangeAt(t)) {
+            SP.log.debug("ClientPlayer", "Seek to " + t.toFixed(2)
+                + "s served from buffer — no pipeline restart");
+            return;
+        }
+
+        // Coalesce the gesture before rebuilding. A scrub fires `seeking`
+        // repeatedly, and the generation counter can only cancel stale restarts
+        // AFTER each one has already wiped the buffer and destroyed the muxer.
+        // Only the event path is debounced: _recover() and switchAudioTrack()
+        // call _restartPipeline directly and await it.
+        var wait = SP.config.CLIENT_SEEK_DEBOUNCE_MS || 0;
+        if (self._seekDebounceTimer) clearTimeout(self._seekDebounceTimer);
+        if (wait <= 0) {
+            self._restartPipeline(t);
+            return;
+        }
+        self._seekDebounceTimer = setTimeout(function() {
+            self._seekDebounceTimer = null;
+            var target = self.video ? self.video.currentTime : t;
+            // A restart is self-provoking: clearing the SourceBuffer pulls data
+            // out from under the playhead, so the element re-enters `seeking` at
+            // the SAME position. Rebuilding again for a target already being
+            // rebuilt only throws away the work in flight.
+            if (self._restartInFlight && Math.abs(self._restartTarget - target) < 0.5) {
+                SP.log.debug("ClientPlayer", "Seek to " + target.toFixed(2)
+                    + "s already being rebuilt — skipping duplicate restart");
+                return;
+            }
+            self._restartPipeline(target);
+        }, wait);
     };
     this.video.addEventListener("seeking", this._seekHandler);
 
@@ -768,8 +923,40 @@ ClientPlayer.prototype._setupSeekHandler = function() {
 // Because the output Opus codecpar is deterministic (always 48 kHz stereo),
 // the muxer re-init produces a byte-identical init segment across both flows.
 // MSE treats an identical init segment as a no-op, so the SourceBuffer stays.
+// Seconds that must remain buffered past a seek target for the in-buffer fast
+// path. Landing right at the live edge with no rebuild would stall visibly.
+ClientPlayer.IN_BUFFER_SEEK_MARGIN_SEC = 1.5;
+
+// The buffered range containing `t` with at least the margin still ahead, or null.
+ClientPlayer.prototype._bufferedRangeAt = function(t) {
+    var b = this.video ? this.video.buffered : null;
+    if (!b) return null;
+    var margin = ClientPlayer.IN_BUFFER_SEEK_MARGIN_SEC;
+    for (var i = 0; i < b.length; i++) {
+        if (t >= b.start(i) && t + margin <= b.end(i)) {
+            return { start: b.start(i), end: b.end(i) };
+        }
+    }
+    return null;
+};
+
+// Publishes _restartInFlight/_restartTarget for the seek handler's duplicate
+// guard around the actual rebuild. Cleared only by the call that still owns the
+// latest generation, so a superseded restart can't clear its successor's flag.
 ClientPlayer.prototype._restartPipeline = async function(resumeTime, newAudioAbsIdx, statusText) {
+    this._restartInFlight = true;
+    this._restartTarget = resumeTime;
+    var generation = this._seekGeneration + 1;
+    try {
+        return await this._rebuildPipeline(resumeTime, newAudioAbsIdx, statusText);
+    } finally {
+        if (generation === this._seekGeneration) this._restartInFlight = false;
+    }
+};
+
+ClientPlayer.prototype._rebuildPipeline = async function(resumeTime, newAudioAbsIdx, statusText) {
     var generation = ++this._seekGeneration;
+    this._demuxPtsSec = 0;
 
     // A restart re-establishes the stream from `resumeTime`, so any prior
     // legitimate-EOF state no longer applies (e.g. recovering after a spurious
@@ -1008,6 +1195,11 @@ ClientPlayer.prototype.cleanup = function() {
         this.video.removeEventListener("seeking", this._seekHandler);
         this._seekHandler = null;
     }
+    if (this._seekDebounceTimer) {
+        clearTimeout(this._seekDebounceTimer);
+        this._seekDebounceTimer = null;
+    }
+    this._restartInFlight = false;
 
     if (this.audioReencoder) {
         this.audioReencoder.destroy();
@@ -1156,12 +1348,20 @@ ClientSubtitleCollector.prototype.show = async function(subTrackIndex) {
         return;
     }
 
-    // Walk the demuxer streams to find the N-th subtitle stream (probe-level
-    // indices are dense within the subtitle list, but demuxer indices include
-    // video/audio streams interleaved).
+    // The probe carries each track's absolute container index. Prefer it: the
+    // server drops image-based tracks (PGS/VobSub) from the list, so "the N-th
+    // subtitle stream" in the demuxer can be a PGS track — whose binary payload
+    // then painted garbage over the video when the user picked the text track.
     var absIndex = -1;
+    if (typeof subInfo.stream_index === "number") {
+        var st = demuxer.streams[subInfo.stream_index];
+        if (st && st.codec_type === demuxer.libav.AVMEDIA_TYPE_SUBTITLE) absIndex = st.index;
+    }
+    // Older cached probes: walk the demuxer streams to find the N-th subtitle
+    // stream (probe indices are dense within the subtitle list, demuxer indices
+    // include video/audio streams interleaved).
     var subCount = 0;
-    for (var i = 0; i < demuxer.streams.length; i++) {
+    for (var i = 0; absIndex < 0 && i < demuxer.streams.length; i++) {
         var s = demuxer.streams[i];
         if (s.codec_type === demuxer.libav.AVMEDIA_TYPE_SUBTITLE) {
             if (subCount === subTrackIndex) { absIndex = s.index; break; }

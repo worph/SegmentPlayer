@@ -12,6 +12,8 @@ function ClientDemuxer(fileUrl, fileSize) {
     this.duration = 0;
     this._abortController = null; // for cancelling in-flight range requests
     this._bytesRead = 0;          // cumulative bytes fetched from origin (for metrics)
+    this._destroyed = false;      // latched by destroy(); stops onblockread/retry chains
+    this._lastReadHitFileEnd = false; // latest block read reached the last byte (see sawFileEnd)
     // Optional callbacks the player wires for buffering UI. Fire on the first
     // retry of a given range fetch and on its eventual success. Kept as plain
     // properties so layering stays clean — the demuxer never reaches into the
@@ -26,6 +28,39 @@ ClientDemuxer.prototype.getStats = function() {
         bytesRead: this._bytesRead,
         fileSize: this.fileSize
     };
+};
+
+// What to hand the libav worker for one block read at `offset` of `data` (a
+// read-ahead chunk the page already holds). libav.js posts the bytes to its
+// worker without a transfer list, and structured clone serialises a typed
+// array's WHOLE underlying ArrayBuffer, not the view — so a `subarray` of the
+// 5 MB read-ahead chunk cloned all 5 MB for every ~32 KB libav asked for
+// (meta-watch measured 8.6 ms per post vs 0.05 ms for a 32 KB copy). `slice`
+// copies exactly what is sent, and sending the rest of the chunk (up to
+// CLIENT_BLOCK_SEND_BYTES) lets the worker serve the following reads itself.
+// CLIENT_BLOCK_SEND_BYTES = 0 restores the old view-and-all behaviour.
+ClientDemuxer.prototype._blockPayload = function(data, offset, length) {
+    var cap = SP.config.CLIENT_BLOCK_SEND_BYTES;
+    var avail = data.length - offset;
+    if (!(cap > 0)) return data.subarray(offset, offset + Math.min(length, avail));
+    var n = Math.min(avail, Math.max(length, cap));
+    return data.slice(offset, offset + n);
+};
+
+// Keep the EOF evidence honest when more is sent than was asked: the worker
+// serves the reads inside what it was given without asking again, so the last
+// read of the file may never reach onblockread.
+ClientDemuxer.prototype._noteBlockEnd = function(position, length, sent) {
+    if (!(this.fileSize > 0)) return;
+    var end = Math.max(position + length, position + (sent ? sent.length : 0));
+    this._lastReadHitFileEnd = end >= this.fileSize;
+};
+
+// True when the latest block read ran to or past the last byte of the file.
+// The player uses this to tell a real end-of-file from the fake EOF a flaky
+// range server can produce mid-file.
+ClientDemuxer.prototype.sawFileEnd = function() {
+    return !!this._lastReadHitFileEnd;
 };
 
 ClientDemuxer.prototype.init = async function() {
@@ -126,11 +161,26 @@ ClientDemuxer.prototype._openInput = async function() {
 
     var self = this;
     this.libav.onblockread = async function(name, position, length) {
+        // Teardown can race the worker's next read: bail before opening any new
+        // fetch (a retry chain started now is exactly the leak destroy() stops).
+        // If the worker is still alive, hand it 0 bytes so its call returns.
+        if (self._destroyed) {
+            if (self.libav) {
+                try {
+                    await self.libav.ff_block_reader_dev_send(name, position, new Uint8Array(0));
+                } catch (e) { /* worker already gone */ }
+            }
+            return;
+        }
+
+        self._lastReadHitFileEnd = self.fileSize > 0 && (position + length) >= self.fileSize;
+
         // Serve from cache if available
         var cache = self._readCache;
         if (cache && position >= cache.start && position + length <= cache.end) {
             var offset = position - cache.start;
-            var slice = cache.data.subarray(offset, offset + length);
+            var slice = self._blockPayload(cache.data, offset, length);
+            self._noteBlockEnd(position, length, slice);
             await self.libav.ff_block_reader_dev_send(name, position, slice);
             return;
         }
@@ -154,6 +204,10 @@ ClientDemuxer.prototype._openInput = async function() {
         try {
             var result = await self._fetchRangeWithRetry(position, fetchEnd, controller.signal);
 
+            // destroy() may have landed while the fetch was in flight (that is
+            // what aborted it) — the libav instance is gone, nothing to unwedge.
+            if (self._destroyed) return;
+
             if (result.aborted || result.eof) {
                 // Aborted: caller is doing a seek; subsequent av_seek_frame
                 // clears libav's EOF state, so 0 bytes here is safe.
@@ -165,7 +219,8 @@ ClientDemuxer.prototype._openInput = async function() {
             var buffer = result.buffer;
             self._bytesRead += buffer.length;
             self._readCache = { start: position, end: position + buffer.length, data: buffer };
-            var sendSlice = buffer.subarray(0, Math.min(length, buffer.length));
+            var sendSlice = self._blockPayload(buffer, 0, length);
+            self._noteBlockEnd(position, length, sendSlice);
             await self.libav.ff_block_reader_dev_send(name, position, sendSlice);
         } finally {
             if (self._abortController === controller) {
@@ -264,12 +319,27 @@ ClientDemuxer.prototype._fetchRangeWithRetry = async function(position, fetchEnd
 
     while (true) {
         if (signal.aborted) return { buffer: null, aborted: true, eof: false };
+        if (self._destroyed) return { buffer: null, aborted: true, eof: false };
 
+        // Each attempt gets its own controller, chained to the caller's, so a
+        // stall timer can abort this request without cancelling the read.
+        var attemptCtl = new AbortController();
+        var onOuterAbort = function() { attemptCtl.abort(); };
+        signal.addEventListener("abort", onOuterAbort, { once: true });
         try {
-            var response = await fetch(self.fileUrl, {
-                headers: { "Range": "bytes=" + position + "-" + fetchEnd },
-                signal: signal
-            });
+            var stall = self._armStallTimer(attemptCtl,
+                SP.config.CLIENT_FETCH_HEADERS_MS, "no response headers");
+            var response;
+            try {
+                response = await fetch(self.fileUrl, {
+                    headers: { "Range": "bytes=" + position + "-" + fetchEnd },
+                    signal: attemptCtl.signal
+                });
+            } catch (e) {
+                throw stall.reason && !signal.aborted ? new Error(stall.reason) : e;
+            } finally {
+                stall.clear();
+            }
 
             if (response.status === 416) {
                 // Genuine end-of-file never reaches here: onblockread
@@ -292,12 +362,12 @@ ClientDemuxer.prototype._fetchRangeWithRetry = async function(position, fetchEnd
                 throw new Error("HTTP " + response.status);
             }
 
-            var buffer = new Uint8Array(await response.arrayBuffer());
+            var buffer = await self._readBodyBounded(response, attemptCtl, signal);
             range416 = 0;
             if (stalled && typeof self.onStallEnd === "function") self.onStallEnd();
             return { buffer: buffer, aborted: false, eof: false };
         } catch (err) {
-            if (err.name === "AbortError") {
+            if (err.name === "AbortError" || signal.aborted) {
                 return { buffer: null, aborted: true, eof: false };
             }
 
@@ -320,8 +390,70 @@ ClientDemuxer.prototype._fetchRangeWithRetry = async function(position, fetchEnd
                 function onAbort() { clearTimeout(t); resolve(); }
                 signal.addEventListener("abort", onAbort, { once: true });
             });
+        } finally {
+            signal.removeEventListener("abort", onOuterAbort);
         }
     }
+};
+
+// A one-shot timer that aborts `ctl` after `ms` (0 disables) and remembers
+// why, so the caller can tell its own stall abort from a real cancellation.
+ClientDemuxer.prototype._armStallTimer = function(ctl, ms, what) {
+    var st = { reason: null, t: null, clear: function() { clearTimeout(st.t); } };
+    st.arm = function() {
+        clearTimeout(st.t);
+        if (!(ms > 0)) return;
+        st.t = setTimeout(function() {
+            st.reason = "stalled: " + what + " for " + Math.round(ms / 1000) + "s";
+            ctl.abort();
+        }, ms);
+    };
+    st.arm();
+    return st;
+};
+
+// Read the whole body, aborting if no bytes arrive for CLIENT_FETCH_IDLE_MS.
+// `response.arrayBuffer()` has no timeout: a connection that goes silent
+// mid-body without erroring leaves the read pending forever and the retry loop
+// never runs. A stall here throws a network-style error, so the caller logs it,
+// flags onStallStart and re-requests the same range while the buffer covers it.
+ClientDemuxer.prototype._readBodyBounded = async function(response, attemptCtl, outerSignal) {
+    var idleMs = SP.config.CLIENT_FETCH_IDLE_MS;
+    if (!(idleMs > 0) || !response.body || !response.body.getReader) {
+        return new Uint8Array(await response.arrayBuffer());
+    }
+    var stall = this._armStallTimer(attemptCtl, idleMs, "no body bytes");
+    var reader = response.body.getReader();
+    var len = Number(response.headers.get("Content-Length"));
+    var out = len > 0 ? new Uint8Array(len) : null;
+    var chunks = out ? null : [];
+    var got = 0;
+    try {
+        while (true) {
+            var step = await reader.read();
+            if (step.done) break;
+            stall.arm();
+            var c = step.value;
+            if (out && got + c.length <= out.length) out.set(c, got);
+            else {
+                // Length header missing or wrong: fall back to collecting.
+                if (out) { chunks = [out.subarray(0, got)]; out = null; }
+                chunks.push(c);
+            }
+            got += c.length;
+        }
+    } catch (e) {
+        if (stall.reason && !outerSignal.aborted) {
+            throw new Error(stall.reason + " (" + got + " bytes in)");
+        }
+        throw e;
+    } finally {
+        stall.clear();
+    }
+    if (out) return got === out.length ? out : out.subarray(0, got);
+    var buf = new Uint8Array(got), off = 0;
+    for (var i = 0; i < chunks.length; i++) { buf.set(chunks[i], off); off += chunks[i].length; }
+    return buf;
 };
 
 // Fix missing audio codec parameters using probe data from the server.
@@ -466,6 +598,11 @@ ClientDemuxer.prototype.seek = async function(timeSeconds) {
 };
 
 ClientDemuxer.prototype.destroy = async function() {
+    // Order matters: terminating the worker does not stop a fetch + backoff
+    // chain already running on the main thread inside onblockread, so latch the
+    // flag and abort the in-flight request first — both check it.
+    this._destroyed = true;
+    this.abortReads();
     if (this.libav) {
         try {
             if (this.pkt) await this.libav.av_packet_free(this.pkt);

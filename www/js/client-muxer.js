@@ -63,6 +63,7 @@ function ClientMuxer(libav) {
     this.pkt = 0;     // reusable packet
     this.outputChunks = [];
     this._pendingTail = null;   // incomplete trailing fragment held across mux() calls
+    this._heldCalls = 0;        // mux() calls in a row that ended with a held tail (see _noteHeld)
     this.initialized = false;
     this.streamMap = {};        // input stream index -> output stream index
     this.lastStreamDts = {};    // last DTS written per output stream (cross-batch monotonicity)
@@ -420,13 +421,15 @@ ClientMuxer.prototype.mux = async function(packets) {
         return a.dts - b.dts || a.stream_index - b.stream_index;
     });
 
-    // Write packets non-interleaved (DTS is already correct and monotonic)
-    await this.libav.ff_write_multi(this.oc, this.pkt, flatPackets, false);
+    // Write packets non-interleaved (DTS is already correct and monotonic),
+    // one fragment per write — see _writeFragmentAligned.
+    await this._writeFragmentAligned(flatPackets);
 
     // Flush the IO context to ensure all data reaches the onwrite callback.
     await this.libav.avio_flush(this.pb);
 
     var output = this._collectOutput();
+    this._noteHeld();
 
     // Prepend init segment (ftyp) to first real output. We deliberately hold
     // _initSegment through any warmup null-returns so MSE only sees "init +
@@ -440,6 +443,92 @@ ClientMuxer.prototype.mux = async function(packets) {
     }
 
     return output;
+};
+
+// Write `flatPackets`, flushing the IO buffer before every video keyframe.
+//
+// ⚠ WHY (ported from meta-watch, Deck #760). libav writes a fragment (moof +
+// mdat) when it is handed the NEXT video keyframe, and sizes the moof/traf/trun
+// boxes by seeking back to patch them. Our output device is a stream: that seek
+// only works while the target is still inside libav's 256 KiB IO buffer. When a
+// moof straddles a buffer boundary the patch fails and the size word is written
+// INLINE instead — stray 4-byte words between moof and mdat, every trun data
+// offset short by their length, and _collectOutput holds everything after it
+// until the EOF flush (measured: 76 MB held from fragment 113 of a 774 kb/s
+// episode). A batch carrying one keyframe never hits it, because the previous
+// call ended on avio_flush; a batch carrying several (any low-bitrate file,
+// where one readPackets batch spans multiple GOPs) does. So give every fragment
+// an empty buffer to start on, at the cost of one worker round trip per GOP.
+ClientMuxer.prototype._writeFragmentAligned = async function(flatPackets) {
+    var start = 0;
+    for (var i = 1; i < flatPackets.length; i++) {
+        var p = flatPackets[i];
+        if (!(p.flags & 1) || this._streamKind[p.stream_index] !== "video") continue;
+        await this.libav.ff_write_multi(this.oc, this.pkt, flatPackets.slice(start, i), false);
+        await this.libav.avio_flush(this.pb);
+        start = i;
+    }
+    await this.libav.ff_write_multi(this.oc, this.pkt,
+        start === 0 ? flatPackets : flatPackets.slice(start), false);
+};
+
+// Track output the collector is holding back across calls. libav writes a whole
+// fragment inside one ff_write_multi, so a held tail is only legitimate for the
+// call it appears in. One that survives several calls means _collectOutput
+// cannot get past a box, and from then on nothing is emitted: the pump would
+// read the file to the end and the EOF flush hand MSE one fragment the size of
+// the rest of the file. The pump asks isStuck() after every mux() and rebuilds.
+ClientMuxer.prototype._noteHeld = function() {
+    var held = this._pendingTail ? this._pendingTail.length : 0;
+    if (held === 0) { this._heldCalls = 0; return; }
+    this._heldCalls = (this._heldCalls || 0) + 1;
+    if (this._heldCalls === ClientMuxer.HELD_CALLS_STUCK && !this._stuckLogged) {
+        this._stuckLogged = true;
+        SP.log.warn("Muxer", "output held back for " + this._heldCalls + " calls ("
+            + (held / 1048576).toFixed(1) + " MB) — " + this._describeHeld());
+    }
+};
+
+// Calls in a row that ended with held output before the muxer counts as stuck.
+ClientMuxer.HELD_CALLS_STUCK = 3;
+
+ClientMuxer.prototype.pendingBytes = function() {
+    return this._pendingTail ? this._pendingTail.length : 0;
+};
+
+ClientMuxer.prototype.heldCalls = function() { return this._heldCalls || 0; };
+
+// `maxBytes` (0 = no byte limit) catches a single enormous held tail before the
+// call count does.
+ClientMuxer.prototype.isStuck = function(maxBytes) {
+    if ((this._heldCalls || 0) >= ClientMuxer.HELD_CALLS_STUCK) return true;
+    return maxBytes > 0 && this.pendingBytes() >= maxBytes;
+};
+
+// Where the box walk stops in the held bytes, for the log: each top-level box
+// as offset:type/size, then the raw bytes at the point it could not pass.
+ClientMuxer.prototype._describeHeld = function() {
+    var t = this._pendingTail;
+    if (!t) return "nothing held";
+    var u32 = function(p) { return ((t[p] << 24) | (t[p + 1] << 16) | (t[p + 2] << 8) | t[p + 3]) >>> 0; };
+    var typ = function(p) {
+        var s = "";
+        for (var k = 4; k < 8; k++) {
+            var c = t[p + k];
+            s += (c >= 32 && c < 127) ? String.fromCharCode(c) : "?";
+        }
+        return s;
+    };
+    var walk = [], p = 0;
+    while (p + 8 <= t.length && walk.length < 6) {
+        var sz = u32(p);
+        walk.push(p + ":" + typ(p) + "/" + sz);
+        if (sz < 8 || p + sz > t.length) break;
+        p += sz;
+    }
+    var hex = "";
+    for (var i = p; i < Math.min(p + 16, t.length); i++) hex += (t[i] < 16 ? "0" : "") + t[i].toString(16);
+    return "walk " + walk.join(" ") + " · bytes@" + p + " " + hex;
 };
 
 // Passthrough emission for audio/other/synthesis-fallback: DTS = PTS, keep
@@ -757,9 +846,11 @@ ClientMuxer.prototype.flush = async function() {
         tailPackets.sort(function(a, b) {
             return a.dts - b.dts || a.stream_index - b.stream_index;
         });
-        await this.libav.ff_write_multi(this.oc, this.pkt, tailPackets, false);
+        await this._writeFragmentAligned(tailPackets);
     }
 
+    // The trailer writes the last fragment: start it on an empty IO buffer too.
+    await this.libav.avio_flush(this.pb);
     await this.libav.av_write_trailer(this.oc);
     await this.libav.avio_flush(this.pb);
     var output = this._collectOutput(true); // EOF — emit everything, hold back nothing

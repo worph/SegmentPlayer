@@ -48,6 +48,14 @@ var SP = {
         CLIENT_RECOVER_MAX: 4,              // recoveries allowed in window before falling back to transcode
         CLIENT_MAX_416_RETRIES: 6,          // consecutive in-range 416s tolerated before accepting real EOF
         CLIENT_SUBTITLE_REFRESH_MS: 1000,   // max lag between collecting a sub packet and committing its cue
+        // Pipeline safety nets (see ClientMuxer._noteHeld / ClientPlayer._pumpLoop).
+        CLIENT_MUX_PENDING_MAX_BYTES: 16 * 1024 * 1024, // muxer holding this much unparseable output → rebuild
+        CLIENT_DEMUX_LEAD_MAX_SEC: 120,     // demuxer this far past read-ahead target with nothing reaching MSE → hold reads
+        CLIENT_EOF_TAIL_MAX_SEC: 120,       // EOF with more than this unappended → rebuild instead of one giant flush
+        CLIENT_BLOCK_SEND_BYTES: 2 * 1024 * 1024, // bytes handed to the libav worker per block read (0 = old view behaviour)
+        CLIENT_FETCH_HEADERS_MS: 45000,     // range request with no response headers this long → retry
+        CLIENT_FETCH_IDLE_MS: 10000,        // range body with no bytes this long → retry
+        CLIENT_SEEK_DEBOUNCE_MS: 175,       // coalesce a scrub's 'seeking' events into one pipeline rebuild
         videoExtensions: [".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".m2ts"],
         subtitleExtensions: [".vtt", ".srt", ".ass", ".ssa"],
         PRESETS: ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow']

@@ -189,6 +189,35 @@ function stripSRTFormatting(text) {
         .trim();
 }
 
+// Flattening ASS to plain text has two failure modes a real renderer hides:
+//   - \p1 vector drawings ("m 866 196 l 900 196 …", used for typeset signs and
+//     masks) are event TEXT, so stripping the tags leaves raw path commands.
+//   - Lines the author made invisible (e.g. a fansub "wrong player" warning
+//     hidden behind \fscx0\fscy0\clip(0,0,0,0)) appear once the tags go.
+function stripDrawingRuns(text) {
+    // Remove from a \p1..\p9 up to the next \p0 (or the end of the event).
+    return text.replace(/\{[^}]*\\p[1-9]\d*[^}]*\}[\s\S]*?(?=\{[^}]*\\p0[^}]*\}|$)/g, "");
+}
+
+var ASS_INVISIBLE_TESTS = [
+    /\\fscx0(?!\d)/,              // scaled to nothing horizontally…
+    /\\fscy0(?!\d)/,              // …or vertically
+    /\\clip\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/,  // clipped to an empty rect
+    // Every component transparent. Deliberately NOT \1a&HFF& — that hides the
+    // fill but keeps the outline, a real karaoke effect.
+    /\\alpha&H(?:FF|ff)&/
+];
+
+function assEventIsInvisible(text) {
+    var blocks = text.match(/\{[^}]*\}/g);
+    if (!blocks) return false;
+    var joined = blocks.join("");
+    for (var i = 0; i < ASS_INVISIBLE_TESTS.length; i++) {
+        if (ASS_INVISIBLE_TESTS[i].test(joined)) return true;
+    }
+    return false;
+}
+
 // Parse ASS/SSA Dialogue line to plain text
 function parseASSDialogue(text) {
     // Full Dialogue line: Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -210,6 +239,10 @@ function parseASSDialogue(text) {
             }
         }
     }
+
+    // An event meant to be invisible stays invisible ("" is dropped as a cue).
+    if (assEventIsInvisible(text)) return "";
+    text = stripDrawingRuns(text);
 
     return text
         .replace(/\\N/g, "\n")       // ASS newline

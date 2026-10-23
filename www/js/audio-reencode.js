@@ -244,8 +244,21 @@ AudioReencoder.prototype._selectDecoderImpl = async function() {
 
 AudioReencoder.prototype._createDecoder = function() {
     var self = this;
+    // ⚠ Generation captured at construction. Closing a WebCodecs decoder does
+    // not un-queue callbacks already in flight (least of all on the libav
+    // polyfill), so a frame from the PREVIOUS track can arrive after
+    // reset()/reconfigureInput() nulled `_anchorTsUs` and re-seed the anchor —
+    // a constant A/V offset after an audio-track switch that nothing corrects.
+    // The _renderChain check is too late: _extractFrame anchors before it.
+    var gen = this._generation;
     this.decoder = new this._AudioDecoderClass({
-        output: function(frame) { self._onDecodedFrame(frame); },
+        output: function(frame) {
+            if (gen !== self._generation) {
+                try { frame.close(); } catch (e) {}
+                return;
+            }
+            self._onDecodedFrame(frame);
+        },
         error: function(e) {
             // A WebCodecs error callback means the codec has closed itself —
             // it will never accept another packet. Remember it so the next
@@ -259,9 +272,15 @@ AudioReencoder.prototype._createDecoder = function() {
 
 AudioReencoder.prototype._createEncoder = function() {
     var self = this;
+    // Same generation guard one step later: a chunk still in flight from the old
+    // encoder would otherwise land in the NEW _outputQueue and be muxed.
+    var gen = this._generation;
     // Encoder stays native — AudioEncoder for Opus is reliably available.
     this.encoder = new this._AudioEncoderClass({
-        output: function(chunk, metadata) { self._onEncodedChunk(chunk, metadata); },
+        output: function(chunk, metadata) {
+            if (gen !== self._generation) return;
+            self._onEncodedChunk(chunk, metadata);
+        },
         error: function(e) {
             SP.log.error("AudioReencoder", "Encode error:", e);
             self._codecError = e;
